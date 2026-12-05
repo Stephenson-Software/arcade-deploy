@@ -10,6 +10,23 @@ permissions:
   contents: read
 
 jobs:
+  onboard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          repository: Stephenson-Software/arcade
+          ref: v0.6.11
+          path: arcade-server
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - run: pip install pyyaml
+      - name: onboard-game unit tests
+        run: ARCADE_SRC="$PWD/arcade-server/src" python -m unittest discover -s onboard -v
+      - run: onboard/onboard-game --help
+
   deploy-to-a-real-arcade:
     runs-on: ubuntu-latest
     env:
