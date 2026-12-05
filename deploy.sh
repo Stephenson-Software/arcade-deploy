@@ -52,10 +52,36 @@ query=""
 endpoint="${ARCADE_URL%/}/api/games/$ARCADE_SLUG/versions/$version$query"
 echo "Uploading $ARCADE_SLUG $version ($(wc -c < "$work/bundle.tar") bytes) to ${ARCADE_URL%/}"
 skipped=false
-status=$(curl -sS --connect-timeout 20 -o "$work/response" -w '%{http_code}' \
-  -X PUT -H @"$work/auth" -H 'Content-Type: application/x-tar' \
-  --data-binary @"$work/bundle.tar" "$endpoint") || fail "could not reach $ARCADE_URL - check the url input, and that arcade is up"
+# A proxy 502/503/504 or a dropped connection is usually transient (a 502
+# once turned a game's main red), so retry those. Anything else is final.
+ARCADE_ATTEMPTS=${ARCADE_ATTEMPTS:-3}
+ARCADE_RETRY_DELAY=${ARCADE_RETRY_DELAY:-10}
+[[ "$ARCADE_ATTEMPTS" =~ ^[1-9]$ ]] || fail "ARCADE_ATTEMPTS '$ARCADE_ATTEMPTS' must be a digit from 1 to 9"
+[[ "$ARCADE_RETRY_DELAY" =~ ^[0-9]{1,3}$ ]] || fail "ARCADE_RETRY_DELAY '$ARCADE_RETRY_DELAY' must be a whole number of seconds"
+retried=false
+for attempt in $(seq 1 "$ARCADE_ATTEMPTS"); do
+  status=$(curl -sS --connect-timeout 20 -o "$work/response" -w '%{http_code}' \
+    -X PUT -H @"$work/auth" -H 'Content-Type: application/x-tar' \
+    --data-binary @"$work/bundle.tar" "$endpoint") || status=unreachable
+  case "$status" in
+    502|503|504|unreachable) ;;
+    *) break ;;
+  esac
+  [ "$attempt" -lt "$ARCADE_ATTEMPTS" ] || break
+  delay=$((ARCADE_RETRY_DELAY * attempt))
+  echo "::warning::arcade-deploy: attempt $attempt of $ARCADE_ATTEMPTS got ${status/unreachable/no response}; retrying in ${delay}s"
+  retried=true
+  sleep "$delay"
+done
+[ "$status" != unreachable ] || fail "could not reach $ARCADE_URL after $ARCADE_ATTEMPTS attempts - check the url input, and that arcade is up"
 body=$(tr -s '\n ' ' ' < "$work/response")
+
+# A 5xx or a dropped connection can come after the server stored the upload,
+# so a 409 on a retry most likely means the earlier attempt landed.
+if [ "$status" = 409 ] && [ "$retried" = true ]; then
+  echo "::notice::$ARCADE_SLUG $version was already stored when retried; the earlier attempt most likely landed. Check the game shows $version."
+  status=201
+fi
 
 case "$status" in
   201) echo "$body" ;;
