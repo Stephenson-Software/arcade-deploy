@@ -9,6 +9,11 @@ site) and `PUT`s them to arcade's API with the game's token. The version deploye
 counts as success: any other response fails the step with the status and the server's reason,
 except a 409 when `skip-existing` is `true`.
 
+A 502, 503 or 504, or no response at all, is retried: 3 attempts in all, 10 s then 20 s apart
+(`ARCADE_ATTEMPTS` and `ARCADE_RETRY_DELAY` change these). Those usually come from the proxy in
+front of arcade, which can give up after arcade has stored the upload, so a 409 on a retry counts
+as deployed and leaves a notice to check the game shows the new version.
+
 ## Use
 
 ```yaml
@@ -98,6 +103,10 @@ link, `site-dir` ignoring a missing `index` and `game-zip`, an unreachable `url`
 status, `activate: false`, the closing line saying whether a version was stored, made live or
 skipped, and a static site uploaded with `site-dir` (holding absolute and relative symlinks to a
 file outside it, through a `url` with a trailing slash).
+A separate job runs `test/retry_test.sh` against `test/flaky_arcade.py`, a stand-in that answers
+from a script of statuses: a 502 then 201 retries and passes, a 502 then 409 passes with a notice,
+a 503 every time fails after 3 attempts, a 500 and a 409 each fail without a retry, and nothing
+listening fails after 3 attempts.
 Every successful deploy, including a `skip-existing` one, is checked for its `version` and `url`
 outputs. The re-run and wrong-token failures are checked for an error saying what to do next, and
 a `skip-existing` re-run for its notice. The invalid slug and version, each missing file, the broken

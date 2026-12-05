@@ -27,6 +27,17 @@ jobs:
         run: ARCADE_SRC="$PWD/arcade-server/src" python -m unittest discover -s onboard -v
       - run: onboard/onboard-game --help
 
+  retries:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - run: python test/make_bundle.py 1.0.0
+      - name: 502/503/504 and dropped connections are retried; other statuses are not
+        run: test/retry_test.sh
+
   deploy-to-a-real-arcade:
     runs-on: ubuntu-latest
     env:
@@ -146,7 +157,7 @@ jobs:
           # would fail with "could not reach" instead of the expected message.
           expect_error() {  # <expected message> <ARCADE_*=...>...
             local want=$1; shift
-            if env ARCADE_SLUG=fixture ARCADE_TOKEN=x ARCADE_URL=http://127.0.0.1:1 "$@" ./deploy.sh 2> "$RUNNER_TEMP/bad.err"; then exit 1; fi
+            if env ARCADE_SLUG=fixture ARCADE_TOKEN=x ARCADE_URL=http://127.0.0.1:1 ARCADE_RETRY_DELAY=0 "$@" ./deploy.sh 2> "$RUNNER_TEMP/bad.err"; then exit 1; fi
             grep -qxF "::error::arcade-deploy: $want" "$RUNNER_TEMP/bad.err" \
               || { sed 's/^::/: :/' "$RUNNER_TEMP/bad.err"; exit 1; }
           }
@@ -163,9 +174,11 @@ jobs:
           expect_error "empty-site/index.html does not exist (did the build step run?)" ARCADE_SITE_DIR=empty-site
           expect_error "missing-version.txt does not exist (did the build step run?)" ARCADE_SITE_DIR=page-site ARCADE_VERSION_FILE=missing-version.txt
           expect_error "could not copy broken-site - does it hold a broken link?" ARCADE_SITE_DIR=broken-site
-          expect_error "could not reach http://127.0.0.1:1 - check the url input, and that arcade is up"
+          expect_error "ARCADE_ATTEMPTS '0' must be a digit from 1 to 9" ARCADE_ATTEMPTS=0
+          expect_error "ARCADE_RETRY_DELAY 'soon' must be a whole number of seconds" ARCADE_RETRY_DELAY=soon
+          expect_error "could not reach http://127.0.0.1:1 after 3 attempts - check the url input, and that arcade is up"
           # With site-dir set, a missing index or game-zip is not checked.
-          expect_error "could not reach http://127.0.0.1:1 - check the url input, and that arcade is up" ARCADE_SITE_DIR=page-site ARCADE_INDEX=web/missing.html ARCADE_GAME_ZIP=web/missing.zip
+          expect_error "could not reach http://127.0.0.1:1 after 3 attempts - check the url input, and that arcade is up" ARCADE_SITE_DIR=page-site ARCADE_INDEX=web/missing.html ARCADE_GAME_ZIP=web/missing.zip
 
       - name: Any other non-2xx status fails with the status and the server's reason
         run: |
