@@ -51,6 +51,12 @@ For a game registered with `kind: static`, upload a whole build directory:
 The action writes `version.txt` into the uploaded tree and dereferences links, which arcade refuses.
 A broken link fails the step.
 
+## Putting a new game on the arcade
+
+[`onboard/onboard-game`](onboard/README.md) does or checks every step in one command: the token,
+the gateway registry PR, the `ARCADE_TOKEN` secret, the deploy workflow, `ARCADE_ENABLED`, the
+gardener garden and the portal tile. It is a dry run unless given `--apply`.
+
 ## Inputs
 
 | Input | Default | |

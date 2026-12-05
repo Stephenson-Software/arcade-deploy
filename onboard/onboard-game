@@ -1,0 +1,669 @@
+#!/usr/bin/env python3
+"""Put a game on the arcade (<slug>.play.danielstephenson.dev), or check how far it is.
+
+Usage:
+  onboard/onboard-game --repo OWNER/NAME --slug SLUG [options]            # dry run: report each step
+  onboard/onboard-game --repo OWNER/NAME --slug SLUG --apply [options]    # do every step it can
+
+Every step is checked first and skipped when it is already done, so the
+command can be re-run at any point (for example after the gateway PR is
+merged and deployed) and only does what is left. Steps, in order:
+
+  token      mint the upload token into <tokens-dir>/<slug>.token (mode 600,
+             no trailing newline). Never re-minted once the registry has a hash.
+  registry   the slug's entry in the gateway's config/arcade/games.yaml,
+             with the token's sha256. --apply opens a gateway PR (not merged).
+  live       the arcade serves the registry entry (gateway PR merged and
+             deployed). Nothing to apply: re-run once it is.
+  secret     the game repo's ARCADE_TOKEN secret, set from the token file.
+             When setting it is refused, a one-line command is printed for
+             a human to run.
+  workflow   a workflow in the game repo that deploys with
+             Stephenson-Software/arcade-deploy (or passes ARCADE_TOKEN and the
+             slug to a reusable workflow). --apply opens a PR adding
+             .github/workflows/arcade.yml.
+  variable   the game repo's ARCADE_ENABLED=true variable, which turns on
+             deploys from the default branch. Set only once the registry entry
+             is live, so the first deploy does not fail.
+  garden     the repo in the gardener garden and on its merge allow-list
+             (allow-listed only when the repo has CI). Local gardener state.
+  portal     a tile on danielstephenson.dev/play (pages/data/projects.json in
+             Stephenson-Software/danielstephenson-dot-dev). Needs a written
+             description, so it is never automated: a starting entry is printed.
+  watch      arcade-watch reads the registry live, so every game gets a page
+             check; a dedicated entry in its games.json is optional.
+
+Exit status: 0 when every required step is done (dry run) or nothing failed
+(--apply); 1 when steps are left; 2 on a usage error.
+Needs python3 and an authenticated gh. --json prints a machine-readable report.
+"""
+
+import argparse
+import base64
+import datetime
+import hashlib
+import json
+import os
+import re
+import secrets
+import shlex
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+
+GATEWAY = "Stephenson-Software/gateway"
+REGISTRY_PATH = "config/arcade/games.yaml"
+PORTAL_REPO = "Stephenson-Software/danielstephenson-dot-dev"
+PORTAL_PATH = "pages/data/projects.json"
+WATCH_REPO = "Stephenson-Software/arcade-watch"
+API = "https://play.danielstephenson.dev/api/games"
+DOMAIN = "play.danielstephenson.dev"
+SLUG_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+KINDS = ("static", "tak")
+
+DONE, TODO, WAIT, FAIL, INFO = "done", "todo", "waiting", "failed", "info"
+REQUIRED = ("token", "registry", "live", "secret", "workflow", "variable", "garden", "portal")
+
+
+class Step:
+    def __init__(self, name, state, detail, action=None):
+        self.name, self.state, self.detail, self.action = name, state, detail, action
+
+    def asdict(self):
+        return {"step": self.name, "state": self.state, "detail": self.detail, "action": self.action}
+
+
+# ---------------------------------------------------------------- helpers ----
+
+def run(cmd, stdin=None, check=False, cwd=None):
+    """Run a command; return (returncode, stdout, stderr)."""
+    proc = subprocess.run(cmd, input=stdin, capture_output=True, text=True, cwd=cwd)
+    if check and proc.returncode != 0:
+        raise RuntimeError("%s failed: %s" % (" ".join(cmd[:3]), proc.stderr.strip()[:300]))
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+def gh_json(args):
+    code, out, err = run(["gh"] + args)
+    if code != 0:
+        return None
+    try:
+        return json.loads(out)
+    except ValueError:
+        return None
+
+
+def gh_file(repo, path, ref=None):
+    """A file's text from GitHub, or None if it does not exist."""
+    url = "repos/%s/contents/%s" % (repo, path) + ("?ref=%s" % ref if ref else "")
+    data = gh_json(["api", url])
+    if not data or "content" not in data:
+        return None
+    return base64.b64decode(data["content"]).decode("utf-8")
+
+
+def http_json(url, timeout=15):
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except (urllib.error.URLError, ValueError, OSError):
+        return None
+
+
+def token_hash(token):
+    # As `python -m arcade hash-token`: sha256 of the token with surrounding whitespace removed.
+    return hashlib.sha256(token.strip().encode("utf-8")).hexdigest()
+
+
+def parse_registry(text):
+    """{slug: {key: raw value}} from games.yaml (flat keys only, enough to find an entry)."""
+    entries, current = {}, None
+    for line in text.splitlines():
+        m = re.match(r"^  - slug:\s*(\S+)\s*$", line)
+        if m:
+            current = entries.setdefault(m.group(1).strip("\"'"), {})
+            continue
+        m = re.match(r"^    ([a-z0-9_]+):\s*(.*?)\s*$", line)
+        if m and current is not None:
+            current[m.group(1)] = m.group(2).strip("\"'")
+        elif line.strip() and not line.startswith("    ") and not line.lstrip().startswith("#"):
+            current = None
+    return entries
+
+
+def registry_entry(args, sha, today):
+    lines = []
+    if args.blurb:
+        lines.append("  # %s" % args.blurb)
+    lines += [
+        "  - slug: %s" % args.slug,
+        "    title: %s" % yaml_scalar(args.title),
+        "    repo: %s" % args.repo,
+        "    owner: %s" % args.owner,
+        '    token_sha256: "%s"' % sha,
+    ]
+    if args.canonical:
+        lines.append("    canonical: %s" % args.canonical)
+    lines += ["    kind: %s" % args.kind, "    added: %s" % today]
+    if args.tags:
+        lines.append("    tags: [%s]" % ", ".join(args.tags))
+    if args.engine:
+        lines.append("    engine: %s" % args.engine)
+    return "\n".join(lines) + "\n"
+
+
+def yaml_scalar(text):
+    if re.match(r"^[A-Za-z0-9][A-Za-z0-9 ()'.,!&-]*$", text) and not text.endswith(":"):
+        return text
+    return json.dumps(text)
+
+
+def has_deploy(workflows, slug):
+    """Which workflow deploys the slug: arcade-deploy with this slug, or a call
+    that passes ARCADE_TOKEN and the slug on to a reusable workflow."""
+    for name, text in sorted(workflows.items()):
+        mentions_slug = re.search(r"(^|[\s:'\"])%s($|[\s'\"])" % re.escape(slug), text, re.M)
+        if not mentions_slug:
+            continue
+        if "arcade-deploy" in text or "ARCADE_TOKEN" in text:
+            return name
+    return None
+
+
+def default_version_cmd(files):
+    if "package.json" in files:
+        return "node -p \"require('./package.json').version\""
+    if "version.txt" in files:
+        return "tr -d '[:space:]' < version.txt"
+    return "echo 0.0.0"
+
+
+def deploy_workflow(args, default_branch, version_cmd):
+    """The .github/workflows/arcade.yml that --apply adds when the repo has no deploy."""
+    if args.after_workflow:
+        trigger = (
+            "  workflow_run:\n"
+            "    workflows: [%s]\n"
+            "    types: [completed]\n"
+            "    branches: [%s]\n" % (json.dumps(args.after_workflow), default_branch)
+        )
+        gate = ("github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success'"
+                " && github.event.workflow_run.event == 'push' && vars.ARCADE_ENABLED == 'true')")
+        ref = "${{ github.event.workflow_run.head_sha || github.sha }}"
+        after = " after %s passes" % json.dumps(args.after_workflow)
+    else:
+        trigger = "  push:\n    branches: [%s]\n" % default_branch
+        gate = "github.event_name == 'workflow_dispatch' || vars.ARCADE_ENABLED == 'true'"
+        ref = "${{ github.sha }}"
+        after = ""
+    build = ""
+    if args.build:
+        build = "      - name: Build\n        run: %s\n\n" % args.build
+    if args.kind == "static":
+        inputs = "          site-dir: %s\n" % args.site_dir
+    else:
+        inputs = ""
+    return (
+        "# Deploys the game to the arcade, https://%s.%s, on every push to %s%s\n"
+        "# once the repository variable ARCADE_ENABLED is true. Added by arcade-deploy's\n"
+        "# onboard/onboard-game; the version is <package version>+g<commit>.\n"
+        "name: Arcade\n\n"
+        "on:\n%s  workflow_dispatch:\n\n"
+        "permissions:\n  contents: read\n\n"
+        "concurrency:\n  group: arcade-deploy\n  cancel-in-progress: false\n\n"
+        "jobs:\n"
+        "  deploy:\n"
+        "    name: Deploy to the arcade\n"
+        "    if: %s\n"
+        "    runs-on: ubuntu-24.04\n"
+        "    steps:\n"
+        "      - uses: actions/checkout@v4\n"
+        "        with:\n"
+        "          ref: %s\n\n"
+        "%s"
+        "      - name: Write the deploy version\n"
+        "        run: echo \"$(%s)+g$(git rev-parse --short=7 HEAD)\" > \"$RUNNER_TEMP/arcade-version.txt\"\n\n"
+        "      - uses: Stephenson-Software/arcade-deploy@v1\n"
+        "        with:\n"
+        "          slug: %s\n"
+        "          token: ${{ secrets.ARCADE_TOKEN }}\n"
+        "%s"
+        "          version-file: ${{ runner.temp }}/arcade-version.txt\n"
+    ) % (args.slug, DOMAIN, default_branch, after, trigger, gate, ref, build, version_cmd, args.slug, inputs)
+
+
+def portal_skeleton(args):
+    return json.dumps({
+        "id": args.slug,
+        "title": args.title,
+        "description": "<one paragraph: what the game is and why it is fun>",
+        "githubLink": "https://github.com/%s" % args.repo,
+        "technology": "<e.g. JavaScript / Strata (WebAssembly)>",
+        "category": "Games",
+        "status": "Active",
+        "glyph": "<a Material Symbols icon name>",
+        "playLink": "https://%s.%s" % (args.slug, DOMAIN),
+        "added": datetime.date.today().isoformat(),
+        "tier": "small",
+        "controls": "<how to play, keyboard and phone>",
+        "embed": "plain",
+        "tags": args.tags or [],
+        "engine": args.engine or "other",
+    }, indent=2)
+
+
+def open_pr(repo, base, branch, path, content, title, body, commit_message, workdir):
+    """Clone repo into workdir, put content at path on a new branch, push, open a PR. Returns the URL."""
+    dest = os.path.join(workdir, repo.replace("/", "__"))
+    run(["gh", "repo", "clone", repo, dest, "--", "-q", "--depth", "1", "--branch", base], check=True)
+    run(["git", "checkout", "-q", "-b", branch], cwd=dest, check=True)
+    full = os.path.join(dest, path)
+    os.makedirs(os.path.dirname(full), exist_ok=True)
+    with open(full, "w") as handle:
+        handle.write(content)
+    run(["git", "add", path], cwd=dest, check=True)
+    run(["git", "commit", "-q", "-F", "-"], stdin=commit_message, cwd=dest, check=True)
+    run(["git", "push", "-q", "-u", "origin", branch], cwd=dest, check=True)
+    _, out, _ = run(["gh", "pr", "create", "-R", repo, "--base", base, "--head", branch,
+                     "--title", title, "--body-file", "-"], stdin=body, cwd=dest, check=True)
+    return out.strip().splitlines()[-1]
+
+
+def open_pr_for(repo, branch):
+    data = gh_json(["pr", "list", "-R", repo, "--head", branch, "--state", "open", "--json", "url"])
+    return data[0]["url"] if data else None
+
+
+# ------------------------------------------------------------------ steps ----
+
+class Onboarding:
+    def __init__(self, args):
+        self.args = args
+        self.apply = args.apply
+        self.steps = []
+        self.token_file = os.path.join(os.path.expanduser(args.tokens_dir), "%s.token" % args.slug)
+        self.workdir = None
+        self.footer = args.footer.replace("\\n", "\n")
+
+    def add(self, name, state, detail, action=None):
+        self.steps.append(Step(name, state, detail, action))
+
+    def scratch(self):
+        if self.workdir is None:
+            self.workdir = tempfile.mkdtemp(prefix="onboard-%s-" % self.args.slug)
+        return self.workdir
+
+    def body(self, text):
+        return text + ("\n\n" + self.footer if self.footer else "") + "\n"
+
+    def commit_message(self, subject, text):
+        return subject + "\n\n" + text + ("\n\n" + self.args.commit_trailer.replace("\\n", "\n")
+                                          if self.args.commit_trailer else "") + "\n"
+
+    # -- token -------------------------------------------------------------
+    def step_token(self, entry):
+        a = self.args
+        if os.path.exists(self.token_file):
+            with open(self.token_file) as handle:
+                raw = handle.read()
+            if not raw.strip():
+                self.add("token", FAIL, "%s is empty" % self.token_file)
+                return None
+            note = "" if raw == raw.rstrip("\n") else " (it ends in a newline; the hash ignores it)"
+            if entry and entry.get("token_sha256") and entry["token_sha256"] != token_hash(raw):
+                self.add("token", FAIL, "%s does not match the registry's token_sha256: the registry was"
+                         " made with another token; restore it or re-register" % self.token_file)
+                return None
+            self.add("token", DONE, "%s%s" % (self.token_file, note))
+            return raw.strip()
+        if entry and entry.get("token_sha256"):
+            self.add("token", FAIL, "the registry has a hash for %s but %s is missing; restore the token"
+                     " file (the token can't be recovered from the hash) or change token_sha256 in"
+                     " a gateway PR" % (a.slug, self.token_file))
+            return None
+        if not self.apply:
+            self.add("token", TODO, "%s does not exist" % self.token_file, "mint it")
+            return None
+        os.makedirs(os.path.dirname(self.token_file), exist_ok=True)
+        token = secrets.token_urlsafe(32)
+        fd = os.open(self.token_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as handle:
+            handle.write(token)  # no trailing newline
+        self.add("token", DONE, "minted %s" % self.token_file)
+        return token
+
+    # -- registry ----------------------------------------------------------
+    def step_registry(self, registry_text, entries, token):
+        a = self.args
+        entry = entries.get(a.slug)
+        branch = "arcade/register-%s" % a.slug
+        if entry:
+            if entry.get("repo", "").lower() != a.repo.lower():
+                self.add("registry", FAIL, "slug %s is registered to %s, not %s" % (a.slug, entry.get("repo"), a.repo))
+            else:
+                self.add("registry", DONE, "%s:%s has %s (kind %s)" % (GATEWAY, REGISTRY_PATH, a.slug,
+                                                                       entry.get("kind", "tak")))
+            return
+        pr = open_pr_for(GATEWAY, branch)
+        if pr:
+            self.add("registry", WAIT, "gateway PR open: %s (merge it; its deploy makes the slug live)" % pr)
+            return
+        missing = [flag for flag, value in (("--title", a.title), ("--tags", a.tags), ("--engine", a.engine))
+                   if not value]
+        if not self.apply or token is None:
+            why = "" if token is not None or not self.apply else " (needs the token first)"
+            self.add("registry", TODO, "%s is not in %s:%s%s" % (a.slug, GATEWAY, REGISTRY_PATH, why),
+                     "open a gateway PR adding it" + (" (give %s)" % ", ".join(missing) if missing else ""))
+            return
+        if missing:
+            self.add("registry", FAIL, "registering needs %s" % ", ".join(missing))
+            return
+        text = registry_text.rstrip("\n") + "\n\n" + registry_entry(a, token_hash(token),
+                                                                    datetime.date.today().isoformat())
+        title = "arcade: register %s" % a.slug
+        detail = ("The `%s` slug is reserved in the arcade registry for %s (kind %s, tags %s, engine %s), "
+                  "with the sha256 of its upload token. The token itself is kept outside the repository "
+                  "and is set as the game repository's ARCADE_TOKEN secret.\n\n"
+                  "Opened by arcade-deploy's `onboard/onboard-game`." % (a.slug, a.repo, a.kind,
+                                                                         ", ".join(a.tags), a.engine))
+        try:
+            url = open_pr(GATEWAY, "master", branch, REGISTRY_PATH, text, title, self.body(detail),
+                          self.commit_message(title, detail), self.scratch())
+            self.add("registry", WAIT, "opened %s (merge it; its deploy makes the slug live)" % url)
+        except RuntimeError as error:
+            self.add("registry", FAIL, str(error))
+
+    # -- live --------------------------------------------------------------
+    def step_live(self, live):
+        if live is None:
+            self.add("live", WAIT, "%s could not be read" % API)
+        elif self.args.slug not in live:
+            self.add("live", WAIT, "%s is not served yet (merge and deploy the gateway PR, then re-run)" % self.args.slug)
+        else:
+            game = live[self.args.slug]
+            current = game.get("current")
+            self.add("live", DONE, "https://%s.%s/ registered%s" % (
+                self.args.slug, DOMAIN, ", serving %s" % current if current else ", no version deployed yet"))
+
+    # -- secret ------------------------------------------------------------
+    def step_secret(self, token):
+        a = self.args
+        names = gh_json(["secret", "list", "-R", a.repo, "--json", "name"])
+        if names is None:
+            self.add("secret", FAIL, "could not list %s's secrets (needs admin on the repo)" % a.repo)
+            return
+        if any(item["name"] == "ARCADE_TOKEN" for item in names):
+            self.add("secret", DONE, "%s has ARCADE_TOKEN (the value can't be read back)" % a.repo)
+            return
+        command = "gh secret set ARCADE_TOKEN -R %s < %s" % (a.repo, shlex.quote(self.token_file))
+        if not self.apply or token is None:
+            self.add("secret", TODO, "%s has no ARCADE_TOKEN secret" % a.repo, command)
+            return
+        with open(self.token_file) as handle:
+            code, _, err = run(["gh", "secret", "set", "ARCADE_TOKEN", "-R", a.repo], stdin=handle.read().strip())
+        if code == 0:
+            self.add("secret", DONE, "set ARCADE_TOKEN on %s" % a.repo)
+        else:
+            self.add("secret", FAIL, "setting it was refused (%s); run it by hand:\n    ! %s"
+                     % (err.strip()[:120] or "exit %d" % code, command), "! " + command)
+
+    # -- workflow ----------------------------------------------------------
+    def step_workflow(self, repo_info):
+        a = self.args
+        branch = repo_info["default_branch"]
+        listing = gh_json(["api", "repos/%s/contents/.github/workflows?ref=%s" % (a.repo, branch)]) or []
+        workflows = {}
+        for item in listing:
+            if item.get("name", "").endswith((".yml", ".yaml")):
+                workflows[item["name"]] = gh_file(a.repo, item["path"], branch) or ""
+        found = has_deploy(workflows, a.slug)
+        if found:
+            self.add("workflow", DONE, ".github/workflows/%s deploys %s" % (found, a.slug))
+            return
+        pr_branch = "arcade/deploy-%s" % a.slug
+        pr = open_pr_for(a.repo, pr_branch)
+        if pr:
+            self.add("workflow", WAIT, "deploy workflow PR open: %s" % pr)
+            return
+        if a.kind == "static" and not a.site_dir:
+            self.add("workflow", FAIL if self.apply else TODO,
+                     "no workflow deploys %s" % a.slug, "give --site-dir (and --build, --after-workflow if needed)")
+            return
+        if not self.apply:
+            self.add("workflow", TODO, "no workflow deploys %s" % a.slug,
+                     "open a PR adding .github/workflows/arcade.yml")
+            return
+        top = gh_json(["api", "repos/%s/contents?ref=%s" % (a.repo, branch)]) or []
+        version_cmd = a.version_cmd or default_version_cmd({item["name"] for item in top})
+        content = deploy_workflow(a, branch, version_cmd)
+        title = "Deploy to the arcade with arcade-deploy"
+        detail = ("A workflow is added that deploys the game to https://%s.%s with "
+                  "Stephenson-Software/arcade-deploy@v1 on every push to %s, once the repository variable "
+                  "ARCADE_ENABLED is true (it can also be run by hand).\n\nOpened by arcade-deploy's "
+                  "`onboard/onboard-game`." % (a.slug, DOMAIN, branch))
+        try:
+            url = open_pr(a.repo, branch, pr_branch, ".github/workflows/arcade.yml", content, title,
+                          self.body(detail), self.commit_message(title, detail), self.scratch())
+            self.add("workflow", WAIT, "opened %s (merge it on green)" % url)
+        except RuntimeError as error:
+            self.add("workflow", FAIL, str(error))
+
+    # -- variable ----------------------------------------------------------
+    def step_variable(self, live):
+        a = self.args
+        code, out, _ = run(["gh", "variable", "get", "ARCADE_ENABLED", "-R", a.repo])
+        if code == 0 and out.strip() == "true":
+            self.add("variable", DONE, "%s has ARCADE_ENABLED=true" % a.repo)
+            return
+        current = "is %r" % out.strip() if code == 0 else "is not set"
+        command = "gh variable set ARCADE_ENABLED -R %s --body true" % a.repo
+        if not live or a.slug not in live:
+            self.add("variable", WAIT, "ARCADE_ENABLED %s; it is set once the slug is live" % current, command)
+            return
+        if not self.apply:
+            self.add("variable", TODO, "ARCADE_ENABLED %s" % current, command)
+            return
+        code, _, err = run(["gh", "variable", "set", "ARCADE_ENABLED", "-R", a.repo, "--body", "true"])
+        if code == 0:
+            self.add("variable", DONE, "set ARCADE_ENABLED=true on %s" % a.repo)
+        else:
+            self.add("variable", FAIL, "refused (%s); run: %s" % (err.strip()[:120], command), command)
+
+    # -- garden ------------------------------------------------------------
+    def step_garden(self, repo_info, has_ci):
+        """gardener keeps the active garden in garden.json; while that is trimmed
+        (2026-12 plan change) the whole garden is garden.full.json, and a new
+        repo joins that one so the trim stays as it is."""
+        a = self.args
+        state = os.path.expanduser(a.gardener_state)
+        full_path = os.path.join(state, "garden.full.json")
+        try:
+            with open(os.path.join(state, "garden.json")) as handle:
+                garden = {r.lower() for r in json.load(handle)}
+            with open(os.path.join(state, "merge_allowlist.json")) as handle:
+                allow = {r.lower() for r in json.load(handle)}
+            full = None
+            if os.path.exists(full_path):
+                with open(full_path) as handle:
+                    full = json.load(handle)
+        except (OSError, ValueError):
+            self.add("garden", INFO, "no gardener state at %s; skipped" % state)
+            return
+        repo = a.repo.lower()
+        in_garden = repo in garden or (full is not None and repo in {r.lower() for r in full})
+        need = []
+        if not in_garden:
+            need.append("garden")
+        if repo not in allow and has_ci:
+            need.append("allowlist")
+        if not need:
+            where = "the garden" if repo in garden else "the full garden (garden.full.json; the active garden is trimmed)"
+            extra = " and on the allow-list" if repo in allow else " (not allow-listed: the repo has no CI yet)"
+            self.add("garden", DONE, "in %s%s" % (where, extra))
+            return
+        gardener = os.path.expanduser(a.gardener_dir)
+        commands = []
+        for n in need:
+            if n == "garden" and full is not None:
+                commands.append("add %s to %s" % (a.repo, full_path))
+            else:
+                commands.append("cd %s && python3.12 -m gardener %s add --repo %s" % (gardener, n, a.repo))
+        if not self.apply:
+            self.add("garden", TODO, "missing from: %s" % ", ".join(need), "\n".join(commands))
+            return
+        for n in need:
+            if n == "garden" and full is not None:
+                full.append(a.repo)
+                tmp = full_path + ".tmp"
+                with open(tmp, "w") as handle:
+                    json.dump(full, handle, indent=2)
+                    handle.write("\n")
+                os.replace(tmp, full_path)
+                continue
+            code, _, err = run(["python3.12", "-m", "gardener", n, "add", "--repo", a.repo], cwd=gardener)
+            if code != 0:
+                self.add("garden", FAIL, "gardener %s add failed: %s" % (n, err.strip()[:200]), "\n".join(commands))
+                return
+        self.add("garden", DONE, "added to: %s" % ", ".join(need))
+
+    # -- portal ------------------------------------------------------------
+    def step_portal(self):
+        a = self.args
+        text = gh_file(PORTAL_REPO, PORTAL_PATH)
+        if text is None:
+            self.add("portal", FAIL, "could not read %s:%s" % (PORTAL_REPO, PORTAL_PATH))
+            return
+        data = json.loads(text)
+        items = data.get("projects", data) if isinstance(data, dict) else data
+        play = "https://%s.%s" % (a.slug, DOMAIN)
+        for item in items:
+            if (item.get("playLink") or "").rstrip("/") == play:
+                note = "" if item.get("trailer") else " (no trailer yet)"
+                self.add("portal", DONE, "danielstephenson.dev/play/%s%s" % (item.get("id"), note))
+                return
+        self.add("portal", TODO, "no tile with playLink %s in %s:%s" % (play, PORTAL_REPO, PORTAL_PATH),
+                 "open a PR adding an entry like:\n" + portal_skeleton(a))
+
+    # -- watch -------------------------------------------------------------
+    def step_watch(self):
+        text = gh_file(WATCH_REPO, "games.json")
+        try:
+            games = json.loads(text)["games"] if text else None
+        except (ValueError, KeyError):
+            games = None
+        if games is None:
+            self.add("watch", INFO, "could not read %s games.json" % WATCH_REPO)
+        elif self.args.slug in games:
+            self.add("watch", DONE, "arcade-watch has a %s check" % games[self.args.slug].get("type"))
+        else:
+            self.add("watch", DONE, "covered by arcade-watch's registry page check (a dedicated games.json"
+                     " entry is optional)")
+
+    # -- all ---------------------------------------------------------------
+    def run(self):
+        a = self.args
+        repo_info = gh_json(["api", "repos/%s" % a.repo])
+        if not repo_info:
+            self.add("repo", FAIL, "%s not found (or gh is not signed in)" % a.repo)
+            return
+        registry_text = gh_file(GATEWAY, REGISTRY_PATH)
+        if registry_text is None:
+            self.add("registry", FAIL, "could not read %s:%s" % (GATEWAY, REGISTRY_PATH))
+            return
+        entries = parse_registry(registry_text)
+        api = http_json(API)
+        live = {g["slug"]: g for g in api["games"]} if api and "games" in api else None
+
+        token = self.step_token(entries.get(a.slug))
+        self.step_registry(registry_text, entries, token)
+        self.step_live(live)
+        self.step_secret(token)
+        self.step_workflow(repo_info)
+        self.step_variable(live)
+        listing = gh_json(["api", "repos/%s/contents/.github/workflows" % a.repo]) or []
+        self.step_garden(repo_info, bool(listing))
+        self.step_portal()
+        self.step_watch()
+
+
+def report(onboarding, as_json):
+    steps = onboarding.steps
+    if as_json:
+        print(json.dumps({"slug": onboarding.args.slug, "repo": onboarding.args.repo,
+                          "apply": onboarding.apply, "steps": [s.asdict() for s in steps]}, indent=2))
+    else:
+        mark = {DONE: "[x]", TODO: "[ ]", WAIT: "[~]", FAIL: "[!]", INFO: "[-]"}
+        print("%s %s on the arcade (%s)" % (onboarding.args.repo, onboarding.args.slug,
+                                           "apply" if onboarding.apply else "dry run"))
+        for s in steps:
+            print("%s %-9s %s" % (mark[s.state], s.name, s.detail))
+            if s.action and s.state != DONE:
+                for line in s.action.splitlines():
+                    print("              %s" % line)
+        bang = [s.action for s in steps if s.action and s.action.startswith("! ")]
+        if bang:
+            print("\nRun this yourself (it was refused here):")
+            for line in bang:
+                print(line)
+    left = [s for s in steps if s.name in REQUIRED and s.state != DONE]
+    failed = [s for s in steps if s.state == FAIL]
+    if onboarding.apply:
+        return 1 if failed else 0
+    return 1 if left or failed else 0
+
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(
+        prog="onboard-game", description=__doc__.split("\n\n")[0],
+        epilog=__doc__.split("\n", 1)[1], formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--repo", required=True, help="the game's repository, OWNER/NAME")
+    parser.add_argument("--slug", required=True, help="the subdomain: <slug>.%s" % DOMAIN)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="report only (the default)")
+    mode.add_argument("--apply", action="store_true", help="do every step that is not done yet")
+    parser.add_argument("--title", help="the game's title (registry; default: from the repo name)")
+    parser.add_argument("--tags", type=lambda s: [t.strip() for t in s.split(",") if t.strip()],
+                        default=[], help="comma-separated theme tags, e.g. puzzle,story")
+    parser.add_argument("--kind", choices=KINDS, default="static", help="static (default) or tak")
+    parser.add_argument("--engine", help="strata, sdl, tak or other (static games default to other)")
+    parser.add_argument("--canonical", help="the game's portal page, e.g. https://danielstephenson.dev/play/<slug>")
+    parser.add_argument("--blurb", help="a one-line comment above the registry entry")
+    parser.add_argument("--owner", default="dmccoystephenson", help="the registry's owner field")
+    parser.add_argument("--site-dir", help="static games: the built directory to upload (e.g. web)")
+    parser.add_argument("--build", help="a shell command the deploy job runs before uploading")
+    parser.add_argument("--after-workflow", help="deploy only after this workflow (by name) passes on a push")
+    parser.add_argument("--version-cmd", help="prints the game's version (default: package.json, version.txt, else 0.0.0)")
+    parser.add_argument("--tokens-dir", default="~/gateway-claude/arcade-tokens", help="where tokens are kept (default %(default)s)")
+    parser.add_argument("--gardener-dir", default="/root/gardener", help="gardener checkout (default %(default)s)")
+    parser.add_argument("--gardener-state", default="~/.local/state/gardener", help="gardener state (default %(default)s)")
+    parser.add_argument("--footer", default=os.environ.get("ONBOARD_PR_FOOTER", ""),
+                        help="text appended to PR bodies (env ONBOARD_PR_FOOTER; \\n for newlines)")
+    parser.add_argument("--commit-trailer", default=os.environ.get("ONBOARD_COMMIT_TRAILER", ""),
+                        help="lines appended to commit messages (env ONBOARD_COMMIT_TRAILER)")
+    parser.add_argument("--json", action="store_true", help="print the report as JSON")
+    args = parser.parse_args(argv)
+    if not re.match(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", args.repo):
+        parser.error("--repo must be OWNER/NAME")
+    if not SLUG_RE.match(args.slug):
+        parser.error("--slug must be lower-case letters, digits and hyphens (a DNS label)")
+    if not args.title:
+        args.title = " ".join(w.capitalize() for w in re.split(r"[-_]", args.repo.split("/")[1]))
+    if not args.engine and args.kind == "tak":
+        args.engine = "tak"
+    return args
+
+
+def main(argv=None):
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    if run(["gh", "auth", "status"])[0] != 0:
+        print("onboard-game: gh is not signed in (run `gh auth login`)", file=sys.stderr)
+        return 2
+    onboarding = Onboarding(args)
+    onboarding.run()
+    return report(onboarding, args.json)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
