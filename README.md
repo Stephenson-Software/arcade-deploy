@@ -76,6 +76,9 @@ gardener garden and the portal tile. It is a dry run unless given `--apply`.
 | `activate` | `true` | `false` stores the version without making it live (promote later with arcade's `POST /api/games/<slug>/current`) |
 | `skip-existing` | `false` | treat "already deployed" (409) as success, for re-run jobs |
 
+`activate` and `skip-existing` take exactly `true` or `false`. Any other value (`False`, `yes`) is
+treated as the default and leaves a warning on the run.
+
 Outputs: `version` and `url`. `url` is `https://<slug>.<rest>/`, where `<rest>` is the `url`
 input without its `http://` or `https://` and trailing slash, so it is `https` either way.
 

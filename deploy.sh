@@ -13,6 +13,16 @@ ARCADE_VERSION_FILE=${ARCADE_VERSION_FILE:-version.txt}
 ARCADE_URL=${ARCADE_URL:-https://play.danielstephenson.dev}
 ARCADE_ACTIVATE=${ARCADE_ACTIVATE:-true}
 ARCADE_SKIP_EXISTING=${ARCADE_SKIP_EXISTING:-false}
+# Only the exact words change anything. Another value ("False", "yes") keeps
+# behaving as the default, as it always has, but no longer silently.
+exact_or_warn() {  # <input name> <value> <default>
+  case "$2" in
+    true|false) ;;
+    *) echo "::warning::arcade-deploy: $1 is '$2', which is neither \"true\" nor \"false\"; using the default, $3" ;;
+  esac
+}
+exact_or_warn activate "$ARCADE_ACTIVATE" true
+exact_or_warn skip-existing "$ARCADE_SKIP_EXISTING" false
 
 [[ "$ARCADE_SLUG" =~ ^[a-z][a-z0-9-]{1,30}$ ]] || fail "slug '$ARCADE_SLUG' is not a valid slug - use the slug from games.yaml: a lowercase letter, then 1-30 lowercase letters, digits or hyphens"
 ARCADE_SITE_DIR=${ARCADE_SITE_DIR:-}
