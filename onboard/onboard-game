@@ -60,7 +60,9 @@ PORTAL_PATH = "pages/data/projects.json"
 WATCH_REPO = "Stephenson-Software/arcade-watch"
 API = "https://play.danielstephenson.dev/api/games"
 DOMAIN = "play.danielstephenson.dev"
-SLUG_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+# As arcade's registry loader and deploy.sh: a slug it refuses must not reach the gateway.
+SLUG_RE = re.compile(r"^[a-z][a-z0-9-]{1,30}$")
+RESERVED_SLUGS = ("play", "www", "api", "arcade", "admin", "static")
 KINDS = ("static", "tak")
 
 DONE, TODO, WAIT, FAIL, INFO = "done", "todo", "waiting", "failed", "info"
@@ -627,7 +629,7 @@ def parse_args(argv):
     parser.add_argument("--tags", type=lambda s: [t.strip() for t in s.split(",") if t.strip()],
                         default=[], help="comma-separated theme tags, e.g. puzzle,story")
     parser.add_argument("--kind", choices=KINDS, default="static", help="static (default) or tak")
-    parser.add_argument("--engine", help="strata, sdl, tak or other (static games default to other)")
+    parser.add_argument("--engine", help="strata, sdl, tak or other (needed to register a static game; a tak game defaults to tak)")
     parser.add_argument("--canonical", help="the game's portal page, e.g. https://danielstephenson.dev/play/<slug>")
     parser.add_argument("--blurb", help="a one-line comment above the registry entry")
     parser.add_argument("--owner", default="dmccoystephenson", help="the registry's owner field")
@@ -647,7 +649,9 @@ def parse_args(argv):
     if not re.match(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", args.repo):
         parser.error("--repo must be OWNER/NAME")
     if not SLUG_RE.match(args.slug):
-        parser.error("--slug must be lower-case letters, digits and hyphens (a DNS label)")
+        parser.error("--slug must be a lower-case letter, then 1-30 lower-case letters, digits or hyphens")
+    if args.slug in RESERVED_SLUGS:
+        parser.error("--slug %s is reserved by the arcade" % args.slug)
     if not args.title:
         args.title = " ".join(w.capitalize() for w in re.split(r"[-_]", args.repo.split("/")[1]))
     if not args.engine and args.kind == "tak":
