@@ -137,20 +137,25 @@ class ArgumentTests(unittest.TestCase):
         self.assertEqual(a.kind, "static")
 
     def test_tags_split(self):
-        a = og.parse_args(["--repo", "o/r", "--slug", "r", "--tags", "puzzle, story,"])
+        a = og.parse_args(["--repo", "o/r", "--slug", "rr", "--tags", "puzzle, story,"])
         self.assertEqual(a.tags, ["puzzle", "story"])
 
     def test_rejects_a_bad_slug(self):
         with self.assertRaises(SystemExit):
             og.parse_args(["--repo", "o/r", "--slug", "Bad_Slug"])
 
+    def test_rejects_slugs_arcade_would_refuse(self):
+        for slug in ("2048", "g", "a" * 32, "api", "arcade"):
+            with self.subTest(slug=slug), self.assertRaises(SystemExit):
+                og.parse_args(["--repo", "o/r", "--slug", slug])
+
 
 class TokenTests(unittest.TestCase):
     def test_existing_token_must_match_the_registry(self):
         with tempfile.TemporaryDirectory() as tmp:
-            with open(os.path.join(tmp, "g.token"), "w") as handle:
+            with open(os.path.join(tmp, "gg.token"), "w") as handle:
                 handle.write("secret-value")
-            a = og.parse_args(["--repo", "o/g", "--slug", "g", "--tokens-dir", tmp])
+            a = og.parse_args(["--repo", "o/g", "--slug", "gg", "--tokens-dir", tmp])
             run = og.Onboarding(a)
             self.assertEqual(run.step_token({"token_sha256": og.token_hash("secret-value")}), "secret-value")
             self.assertEqual(run.steps[-1].state, og.DONE)
@@ -159,7 +164,7 @@ class TokenTests(unittest.TestCase):
 
     def test_dry_run_never_mints(self):
         with tempfile.TemporaryDirectory() as tmp:
-            a = og.parse_args(["--repo", "o/g", "--slug", "g", "--tokens-dir", tmp])
+            a = og.parse_args(["--repo", "o/g", "--slug", "gg", "--tokens-dir", tmp])
             run = og.Onboarding(a)
             self.assertIsNone(run.step_token(None))
             self.assertEqual(run.steps[-1].state, og.TODO)
@@ -167,10 +172,10 @@ class TokenTests(unittest.TestCase):
 
     def test_apply_mints_without_a_newline(self):
         with tempfile.TemporaryDirectory() as tmp:
-            a = og.parse_args(["--repo", "o/g", "--slug", "g", "--tokens-dir", tmp, "--apply"])
+            a = og.parse_args(["--repo", "o/g", "--slug", "gg", "--tokens-dir", tmp, "--apply"])
             run = og.Onboarding(a)
             token = run.step_token(None)
-            path = os.path.join(tmp, "g.token")
+            path = os.path.join(tmp, "gg.token")
             with open(path) as handle:
                 self.assertEqual(handle.read(), token)
             self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
@@ -178,7 +183,7 @@ class TokenTests(unittest.TestCase):
 
     def test_missing_token_with_a_registry_hash_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
-            a = og.parse_args(["--repo", "o/g", "--slug", "g", "--tokens-dir", tmp, "--apply"])
+            a = og.parse_args(["--repo", "o/g", "--slug", "gg", "--tokens-dir", tmp, "--apply"])
             run = og.Onboarding(a)
             self.assertIsNone(run.step_token({"token_sha256": "0" * 64}))
             self.assertEqual(run.steps[-1].state, og.FAIL)
