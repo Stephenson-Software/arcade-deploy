@@ -180,6 +180,15 @@ jobs:
           # With site-dir set, a missing index or game-zip is not checked.
           expect_error "could not reach http://127.0.0.1:1 after 3 attempts - check the url input, and that arcade is up" ARCADE_SITE_DIR=page-site ARCADE_INDEX=web/missing.html ARCADE_GAME_ZIP=web/missing.zip
 
+      - name: A value other than true or false for activate or skip-existing is warned about
+        run: |
+          run() { env ARCADE_SLUG=fixture ARCADE_TOKEN=x ARCADE_URL=http://127.0.0.1:1 ARCADE_RETRY_DELAY=0 "$@" ./deploy.sh > "$RUNNER_TEMP/warn.out" 2>/dev/null || true; }
+          run ARCADE_ACTIVATE=False ARCADE_SKIP_EXISTING=yes
+          grep -qxF "::warning::arcade-deploy: activate is 'False', which is neither \"true\" nor \"false\"; using the default, true" "$RUNNER_TEMP/warn.out"
+          grep -qxF "::warning::arcade-deploy: skip-existing is 'yes', which is neither \"true\" nor \"false\"; using the default, false" "$RUNNER_TEMP/warn.out"
+          run ARCADE_ACTIVATE=false ARCADE_SKIP_EXISTING=true
+          ! grep -q 'which is neither' "$RUNNER_TEMP/warn.out"
+
       - name: Any other non-2xx status fails with the status and the server's reason
         run: |
           # Python's http.server has no PUT handler, so it answers 501.
