@@ -60,7 +60,8 @@ A broken link fails the step.
 
 [`onboard/onboard-game`](onboard/README.md) does or checks every step in one command: the token,
 the gateway registry PR, the `ARCADE_TOKEN` secret, the deploy workflow, `ARCADE_ENABLED`, the
-gardener garden and the portal tile. It is a dry run unless given `--apply`.
+gardener garden and the portal tile. It also reports, without blocking, a hall cabinet with no poster,
+clip or blurb. It is a dry run unless given `--apply`.
 
 ## Inputs
 
