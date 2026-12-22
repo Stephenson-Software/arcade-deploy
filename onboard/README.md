@@ -28,9 +28,10 @@ PR, and sets the secret; after the gateway PR is merged and deployed, the second
 | `variable` | the repo variable `ARCADE_ENABLED` is `true` | sets it, but only once the slug is live |
 | `garden` | the repo is in gardener's garden (`garden.json`, or `garden.full.json` while the active garden is trimmed) and, if it has CI, on the merge allow-list | adds it |
 | `portal` | `danielstephenson.dev/play` has a tile whose `playLink` is the slug's URL | nothing: prints a starting entry for `pages/data/projects.json` (the description needs a human) |
+| `hall` | the game's cabinet in the walkable hall (`https://play.danielstephenson.dev/hall/layout.json`) has a `poster`, `clip` and `blurb` | nothing: advisory only, never affects the exit status; names the arcade tool that fills each gap (`tools/make_hall_posters.py`, `make_hall_clips.py`, `make_hall_blurbs.py` in Stephenson-Software/arcade) |
 | `watch` | always: arcade-watch reads the registry live and page-checks every game | nothing: a dedicated `games.json` entry is optional |
 
-Exit status: `0` when every step is done (dry run) or nothing failed (`--apply`), `1` when steps are
+Exit status (the advisory `hall` step aside): `0` when every step is done (dry run) or nothing failed (`--apply`), `1` when steps are
 left or one failed, `2` on a usage error. `--json` prints the report as JSON for scripts.
 
 PR bodies and commit messages get the text in `ONBOARD_PR_FOOTER` and `ONBOARD_COMMIT_TRAILER`

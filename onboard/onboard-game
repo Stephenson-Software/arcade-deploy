@@ -30,6 +30,9 @@ merged and deployed) and only does what is left. Steps, in order:
   portal     a tile on danielstephenson.dev/play (pages/data/projects.json in
              Stephenson-Software/danielstephenson-dot-dev). Needs a written
              description, so it is never automated: a starting entry is printed.
+  hall       the game's cabinet in the walkable hall has a poster, a clip and a
+             blurb. Advisory and read-only: it names the arcade tool that fills
+             each gap, and never changes the exit status.
   watch      arcade-watch reads the registry live, so every game gets a page
              check; a dedicated entry in its games.json is optional.
 
@@ -60,6 +63,13 @@ PORTAL_PATH = "pages/data/projects.json"
 WATCH_REPO = "Stephenson-Software/arcade-watch"
 API = "https://play.danielstephenson.dev/api/games"
 DOMAIN = "play.danielstephenson.dev"
+HALL_LAYOUT = "https://%s/hall/layout.json" % DOMAIN
+# A cabinet's media, and the tool in Stephenson-Software/arcade that writes each.
+HALL_MEDIA = (
+    ("poster", "tools/make_hall_posters.py --only %s (needs Pillow; without a public image it draws a title card)"),
+    ("clip", "tools/make_hall_clips.py (needs ffmpeg and a trailer on danielstephenson.dev)"),
+    ("blurb", "tools/make_hall_blurbs.py (takes the public GitHub repository's description)"),
+)
 # As arcade's registry loader and deploy.sh: a slug it refuses must not reach the gateway.
 SLUG_RE = re.compile(r"^[a-z][a-z0-9-]{1,30}$")
 RESERVED_SLUGS = ("play", "www", "api", "arcade", "admin", "static")
@@ -548,6 +558,26 @@ class Onboarding:
         self.add("portal", TODO, "no tile with playLink %s in %s:%s" % (play, PORTAL_REPO, PORTAL_PATH),
                  "open a PR adding an entry like:\n" + portal_skeleton(a))
 
+    # -- hall --------------------------------------------------------------
+    def step_hall(self):
+        slug = self.args.slug
+        layout = http_json(HALL_LAYOUT)
+        cabinets = layout.get("cabinets") if isinstance(layout, dict) else None
+        if not isinstance(cabinets, list):
+            self.add("hall", INFO, "could not read %s" % HALL_LAYOUT)
+            return
+        cabinet = next((c for c in cabinets if isinstance(c, dict) and c.get("slug") == slug), None)
+        if cabinet is None:
+            self.add("hall", INFO, "no cabinet for %s in the hall yet (re-run once the game is live)" % slug)
+            return
+        missing = [(name, tool.replace("%s", slug)) for name, tool in HALL_MEDIA if not cabinet.get(name)]
+        if not missing:
+            self.add("hall", DONE, "the cabinet has a poster, a clip and a blurb")
+            return
+        self.add("hall", INFO, "the cabinet has no %s" % ", ".join(name for name, _ in missing),
+                 "in a Stephenson-Software/arcade checkout, then commit what it writes (it ships with the next arcade deploy):\n"
+                 + "\n".join("%s: %s" % m for m in missing))
+
     # -- watch -------------------------------------------------------------
     def step_watch(self):
         text = gh_file(WATCH_REPO, "games.json")
@@ -587,6 +617,7 @@ class Onboarding:
         listing = gh_json(["api", "repos/%s/contents/.github/workflows" % a.repo]) or []
         self.step_garden(repo_info, bool(listing))
         self.step_portal()
+        self.step_hall()
         self.step_watch()
 
 

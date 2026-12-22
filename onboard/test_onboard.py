@@ -13,6 +13,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 loader = importlib.machinery.SourceFileLoader("onboard_game", os.path.join(HERE, "onboard-game"))
@@ -188,6 +189,35 @@ class TokenTests(unittest.TestCase):
             self.assertIsNone(run.step_token({"token_sha256": "0" * 64}))
             self.assertEqual(run.steps[-1].state, og.FAIL)
             self.assertEqual(os.listdir(tmp), [])
+
+
+class HallTests(unittest.TestCase):
+    def check(self, layout):
+        run = og.Onboarding(og.parse_args(["--repo", "o/g", "--slug", "gg"]))
+        with mock.patch.object(og, "http_json", return_value=layout):
+            run.step_hall()
+        return run.steps[-1]
+
+    def test_complete_cabinet_is_done(self):
+        step = self.check({"cabinets": [{"slug": "gg", "poster": "p.jpg", "clip": "c.mp4", "blurb": "A game."}]})
+        self.assertEqual((step.state, step.action), (og.DONE, None))
+
+    def test_each_gap_names_its_tool(self):
+        step = self.check({"cabinets": [{"slug": "gg", "poster": "p.jpg", "blurb": ""}]})
+        self.assertEqual(step.state, og.INFO)
+        self.assertEqual(step.detail, "the cabinet has no clip, blurb")
+        self.assertIn("make_hall_clips.py", step.action)
+        self.assertIn("make_hall_blurbs.py", step.action)
+        self.assertNotIn("make_hall_posters.py", step.action)
+        self.assertIn("make_hall_posters.py --only gg", self.check({"cabinets": [{"slug": "gg"}]}).action)
+
+    def test_unreadable_or_absent_is_only_information(self):
+        for layout in (None, [], {"cabinets": None}, {"cabinets": [{"slug": "other"}]}):
+            with self.subTest(layout=layout):
+                self.assertEqual(self.check(layout).state, og.INFO)
+
+    def test_hall_is_advisory(self):
+        self.assertNotIn("hall", og.REQUIRED)
 
 
 if __name__ == "__main__":
